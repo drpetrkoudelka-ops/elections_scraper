@@ -1,134 +1,143 @@
 """Export municipality results from the Czech 2017 parliamentary election."""
 
-import argparse
 import csv
 import sys
-from pathlib import Path
-from tempfile import NamedTemporaryFile
-from urllib.parse import parse_qsl, urljoin, urlsplit
 
 import requests
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup
+
 
 BASE_URL = "https://volby.gov.cz/pls/ps2017nss/"
-HOSTS = {"volby.cz", "www.volby.cz", "volby.gov.cz", "www.volby.gov.cz"}
-Result = dict[str, str | int]
-FIELDS = ["code", "location", "registered", "envelopes", "valid"]
+HOSTS = ("volby.gov.cz", "www.volby.gov.cz", "volby.cz", "www.volby.cz")
 
 
-def read_arguments() -> tuple[str, Path]:
-    """Read the district URL and CSV destination from the command line."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("district_url", help="municipality selection URL")
-    parser.add_argument("output", type=Path, help="output CSV file")
-    args = parser.parse_args()
-    if args.output.suffix.lower() != ".csv" or "://" in str(args.output):
-        parser.error("The second argument must be a CSV file path.")
-    return args.district_url, args.output
+def read_arguments(arguments: list) -> tuple:
+    """Read the district URL and output filename from the command line."""
+    if len(arguments) != 2:
+        sys.exit('Usage: python main.py "DISTRICT_URL" "OUTPUT.csv"')
+    url, filename = arguments
+    if not filename.lower().endswith(".csv") or "://" in filename:
+        sys.exit("The second argument must be a CSV file path.")
+    return url, filename
 
 
-def load_page(session: requests.Session, url: str) -> BeautifulSoup:
-    """Download a results page and parse its HTML."""
-    response = session.get(url, timeout=30)
-    response.raise_for_status()
-    return BeautifulSoup(response.content, "html.parser")
+def load_page(url: str) -> BeautifulSoup:
+    """Download a page and return its HTML elements."""
+    try:
+        response = requests.get(url, timeout=30)
+    except requests.RequestException:
+        sys.exit(f"Could not download {url}")
+    if response.status_code != 200:
+        sys.exit(f"Download failed with HTTP {response.status_code}: {url}")
+    return BeautifulSoup(response.text, "html.parser")
 
 
-def district_page(session: requests.Session, url: str) -> BeautifulSoup:
-    """Match the supplied URL to a municipality list in the official index."""
-    parts = urlsplit(url)
-    if (
-        parts.scheme not in {"http", "https"}
-        or parts.netloc not in HOSTS
-        or parts.path != "/pls/ps2017nss/ps32"
-    ):
-        raise ValueError("Use a 2017 district selection URL from volby.cz.")
-    parameters = sorted(parse_qsl(parts.query, keep_blank_values=True))
-    index = load_page(session, urljoin(BASE_URL, "ps3?xjazyk=CZ"))
-    for link in index.select('td a[href^="ps32?"]'):
-        href = link["href"]
-        if sorted(parse_qsl(urlsplit(href).query)) == parameters:
-            return load_page(session, urljoin(BASE_URL, href))
-    raise ValueError("The district URL does not match the election index.")
+def find_district_url(url: str) -> str:
+    """Find the requested district in the official election index."""
+    address = url.split("?")
+    if len(address) != 2:
+        sys.exit("Use a district URL from the 2017 election index.")
+    valid_pages = [
+        f"{protocol}://{host}/pls/ps2017nss/ps32"
+        for protocol in ("http", "https")
+        for host in HOSTS
+    ]
+    if address[0] not in valid_pages:
+        sys.exit("Use a district URL from the 2017 election index.")
+
+    # The same district URL can list its query parameters in any order.
+    parameters = sorted(address[1].split("&"))
+    index = load_page(BASE_URL + "ps3?xjazyk=CZ")
+    for link in index.find_all("a"):
+        href = link.get("href", "")
+        if href.startswith("ps32?"):
+            if sorted(href.split("?")[1].split("&")) == parameters:
+                return BASE_URL + href
+    sys.exit("The district was not found in the election index.")
 
 
-def vote_count(cell: Tag | None) -> int:
-    """Read an integer, removing thousands separators used by the source."""
-    if cell is None:
-        raise ValueError("A required result cell is missing.")
-    digits = "".join(cell.get_text().split())
+def read_number(cell_text: str) -> int:
+    """Convert a count such as '1 224' to an integer."""
+    digits = "".join(cell_text.split())
     if not digits.isdecimal():
-        raise ValueError(f"Unexpected vote count: {digits!r}")
+        sys.exit(f"Unexpected count in the results: {cell_text}")
     return int(digits)
 
 
-def municipality_result(page: BeautifulSoup, code: str, name: str) -> Result:
-    """Extract turnout and party vote totals for one municipality."""
-    row: Result = {"code": code, "location": name}
-    for field, header in zip(FIELDS[2:], ("sa2", "sa3", "sa6")):
-        row[field] = vote_count(page.select_one(f'td[headers="{header}"]'))
+def read_turnout(page: BeautifulSoup) -> dict:
+    """Read registered voters, issued envelopes and valid votes."""
+    turnout = {}
+    headers = {"registered": "sa2", "envelopes": "sa3", "valid": "sa6"}
+    for field, header in headers.items():
+        cell = page.find("td", {"headers": header})
+        if cell is None:
+            sys.exit(f"Missing turnout field: {field}")
+        turnout[field] = read_number(cell.get_text())
+    return turnout
 
+
+def read_party_votes(page: BeautifulSoup) -> dict:
+    """Read the party name and vote count from each party row."""
     votes = {}
-    for party in page.select("td.overflow_name"):
-        label = party.get_text(strip=True)
-        votes[label] = vote_count(party.find_next_sibling("td"))
-    if not votes or sum(votes.values()) != row["valid"]:
-        raise ValueError(f"Party totals do not match valid votes for {name}.")
-    return {**row, **votes}
+    for table_row in page.find_all("tr"):
+        party = table_row.find("td", class_="overflow_name")
+        if party is not None:
+            # The party tables contain number, name, votes and percentage.
+            cells = table_row.find_all("td")
+            name = party.get_text(strip=True)
+            votes[name] = read_number(cells[2].get_text())
+    return votes
 
 
-def collect_results(
-    session: requests.Session, district: BeautifulSoup
-) -> list[Result]:
-    """Follow municipality code links and keep the source order."""
-    rows = []
-    for link in district.select("td.cislo a[href]"):
-        code = link.get_text(strip=True)
-        name_cell = link.find_parent("td").find_next_sibling("td")
-        if not code.isdecimal() or name_cell is None:
-            raise ValueError("Unexpected municipality entry in the district.")
-        page = load_page(session, urljoin(BASE_URL, link["href"]))
+def read_municipalities(district: BeautifulSoup) -> list:
+    """Collect results by following the code link for each municipality."""
+    results = []
+    for table_row in district.find_all("tr"):
+        link = table_row.select_one("td.cislo a")
+        if link is None:
+            continue
+        name_cell = table_row.find("td", class_="overflow_name")
         name = name_cell.get_text(strip=True)
-        rows.append(municipality_result(page, code, name))
-    if not rows:
-        raise ValueError("The selected district contains no municipalities.")
-    return rows
+        result = {"code": link.get_text(strip=True), "location": name}
+        page = load_page(BASE_URL + link["href"])
+        turnout = read_turnout(page)
+        votes = read_party_votes(page)
+        if not votes or sum(votes.values()) != turnout["valid"]:
+            sys.exit(f"Party totals do not match valid votes for {name}.")
+        result.update(turnout)
+        result.update(votes)
+        results.append(result)
+    if not results:
+        sys.exit("No municipalities were found in this district.")
+    return results
 
 
-def write_csv(destination: Path, rows: list[Result]) -> Path:
-    """Publish the complete CSV after all rows have been written."""
-    fields = list(dict.fromkeys(key for row in rows for key in row))
-    output = NamedTemporaryFile(
-        mode="w", encoding="utf-8-sig", newline="",
-        dir=destination.parent, delete=False,
-    )
-    temporary = Path(output.name)
+def write_csv(filename: str, results: list) -> str:
+    """Write all municipality rows and return the output filename."""
+    fields = []
+    for result in results:
+        for field in result:
+            if field not in fields:
+                fields.append(field)
     try:
-        with output:
+        with open(filename, "w", encoding="utf-8-sig", newline="") as output:
             writer = csv.DictWriter(output, fieldnames=fields, restval=0)
             writer.writeheader()
-            writer.writerows(rows)
-        temporary.replace(destination)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return destination
+            writer.writerows(results)
+    except OSError:
+        sys.exit(f"Could not write the CSV file: {filename}")
+    return filename
 
 
-def main() -> int:
-    """Run the export and report the outcome."""
-    url, destination = read_arguments()
-    try:
-        with requests.Session() as session:
-            district = district_page(session, url)
-            print(f"Downloading municipality results from {url}", flush=True)
-            rows = collect_results(session, district)
-        saved = write_csv(destination, rows)
-    except (requests.RequestException, OSError, ValueError) as error:
-        print(f"Export failed: {error}", file=sys.stderr)
-        return 1
-    print(f"Saved {len(rows)} municipalities to {saved}.")
-    return 0
+def main() -> None:
+    """Download the selected district and save its results."""
+    url, filename = read_arguments(sys.argv[1:])
+    district = load_page(find_district_url(url))
+    print(f"Downloading municipality results from {url}")
+    results = read_municipalities(district)
+    saved = write_csv(filename, results)
+    print(f"Saved {len(results)} municipalities to {saved}.")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
